@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import re
 import sys
 import threading
 import time
@@ -33,6 +34,7 @@ from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
 from prompt_toolkit.key_binding import KeyBindings, KeyBindingsBase, KeyPressEvent
 from prompt_toolkit.key_binding.bindings.auto_suggest import load_auto_suggest_bindings
 from prompt_toolkit.key_binding.key_bindings import merge_key_bindings
+from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import (
@@ -84,17 +86,46 @@ ENABLE_MODIFIED_KEYS = "\x1b[>4;1m"
 DISABLE_MODIFIED_KEYS = "\x1b[>4;0m"
 
 
+def _modified_key_sequences(mod: int, code: int) -> tuple[str, str]:
+    # xterm format (CSI 27;mod;code ~) and CSI-u format (CSI code;mod u)
+    return f"\x1b[27;{mod};{code}~", f"\x1b[{code};{mod}u"
+
+
+# Shift (modifier 2) on a key that has its own meaning: these become that key, not "ignored".
+SHIFTED_SPECIAL_KEYS = {9: Keys.BackTab, 27: Keys.Escape, 127: Keys.Backspace}
+_SHIFTED_PRINTABLE = re.compile(r"\x1b\[(?:27;2;(\d+)~|(\d+);2u)\Z")
+
+
+def shifted_char(data: str) -> str | None:
+    """The character a Shift+printable key sequence stands for, or None if `data` isn't one.
+
+    Most terminals send a shifted key as the plain character, but some don't: tmux with
+    `extended-keys` in `csi-u` format sends Shift+Space as CSI 32;2u. That happens easily when
+    typing fast, with Shift still held from `*` or `(` as Space goes down.
+    """
+    m = _SHIFTED_PRINTABLE.match(data)
+    if not m:
+        return None
+    code = int(m.group(1) or m.group(2))
+    if not 32 <= code < 127:
+        return None
+    ch = chr(code)
+    return ch.upper() if "a" <= ch <= "z" else ch  # CSI-u may report the unshifted letter
+
+
 def _register_modified_key_sequences() -> None:
-    """Teach prompt_toolkit the modified-key encodings: modified Enter → newline, other combos → ignored."""
+    """Teach prompt_toolkit the modified-key encodings.
+
+    Modified Enter → newline. Shift+Tab/Esc/Backspace → those keys. Shift+printable → Keys.Ignore,
+    which the key bindings turn back into the character (see `shifted_char`). Other combos → ignored.
+    """
     for mod in range(2, 9):
-        # xterm format (CSI 27;mod;code ~) and CSI-u format (CSI code;mod u)
-        for seq in (f"\x1b[27;{mod};13~", f"\x1b[13;{mod}u"):
+        for seq in _modified_key_sequences(mod, 13):
             ANSI_SEQUENCES[seq] = Keys.ControlJ
-        if mod == 2:
-            continue  # shifted printable keys still arrive as plain characters
         for code in (9, 27, 127, *range(32, 127)):
-            for seq in (f"\x1b[27;{mod};{code}~", f"\x1b[{code};{mod}u"):
-                ANSI_SEQUENCES.setdefault(seq, Keys.Ignore)
+            key = SHIFTED_SPECIAL_KEYS.get(code, Keys.Ignore) if mod == 2 else Keys.Ignore
+            for seq in _modified_key_sequences(mod, code):
+                ANSI_SEQUENCES.setdefault(seq, key)
 
 
 _register_modified_key_sequences()
@@ -540,6 +571,14 @@ class Repl:
         kb = KeyBindings()
         focused = has_focus(DEFAULT_BUFFER)
         insert_mode = emacs_mode | vi_insert_mode
+
+        @kb.add(Keys.Ignore)
+        def _shifted_key(event: KeyPressEvent) -> None:
+            # A Shift+printable key sent as an escape sequence: replay it as the plain character,
+            # so every binding (self-insert, vi commands, search) sees what was typed.
+            ch = shifted_char(event.data)
+            if ch:
+                event.app.key_processor.feed(KeyPress(ch, ch), first=True)
 
         @kb.add(Keys.BracketedPaste, filter=focused)
         def _paste(event: KeyPressEvent) -> None:
